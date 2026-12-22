@@ -143,8 +143,24 @@
   function erroRede() {
     return new Error('Não consegui falar com o Supabase. Confira a conexão com a internet e tente de novo.');
   }
+  // Nenhuma chamada pode travar a tela para sempre: 20s e vira erro visível.
+  function fetchComTimeout(url, init) {
+    if (typeof AbortController === 'undefined') return fetch(url, init);
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 20000);
+    var copia = {};
+    Object.keys(init || {}).forEach(function (k) { copia[k] = init[k]; });
+    copia.signal = ctrl.signal;
+    return fetch(url, copia).then(function (resp) {
+      clearTimeout(timer);
+      return resp;
+    }, function (e) {
+      clearTimeout(timer);
+      throw e;
+    });
+  }
   function chamarAuth(corpo, grant) {
-    return fetch(SUPABASE_URL + '/auth/v1/token?grant_type=' + grant, {
+    return fetchComTimeout(SUPABASE_URL + '/auth/v1/token?grant_type=' + grant, {
       method: 'POST',
       headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify(corpo)
@@ -185,7 +201,7 @@
         'Content-Type': 'application/json'
       };
       if (init.headers) Object.keys(init.headers).forEach(function (k) { headers[k] = init.headers[k]; });
-      return fetch(SUPABASE_URL + '/rest/v1/' + caminho, {
+      return fetchComTimeout(SUPABASE_URL + '/rest/v1/' + caminho, {
         method: init.method || 'GET', headers: headers, body: init.body
       });
     }
@@ -347,20 +363,23 @@
   function mostrarCarregando(texto) {
     cartao(cabecalho() + '<p style="font-size:14px;color:#5B564C;margin:18px 0 4px">' + texto + '</p>');
   }
-  function mostrarErroOverlay(mensagem, tentarDeNovo) {
+  function mostrarErroOverlay(mensagem, tentarDeNovo, semTrocar) {
     cartao(cabecalho() +
       '<p role="alert" style="font-size:14px;line-height:1.6;color:#8C2B23;background:#FDF0EF;' +
       'border-radius:12px;padding:12px 16px;margin:18px 0">' + mensagem + '</p>' +
       '<button id="barto-tentar" type="button" style="width:100%;min-height:44px;border:none;border-radius:12px;' +
       'background:#B8923D;color:#fff;font-size:14px;font-weight:600;cursor:pointer">Tentar de novo</button>' +
-      '<button id="barto-trocar" type="button" style="width:100%;min-height:44px;margin-top:10px;border:1px solid #DDD6C9;' +
-      'border-radius:12px;background:#fff;color:#211E19;font-size:14px;font-weight:600;cursor:pointer">Entrar com outro usuário</button>');
+      (semTrocar ? '' :
+        '<button id="barto-trocar" type="button" style="width:100%;min-height:44px;margin-top:10px;border:1px solid #DDD6C9;' +
+        'border-radius:12px;background:#fff;color:#211E19;font-size:14px;font-weight:600;cursor:pointer">Entrar com outro usuário</button>'));
     document.getElementById('barto-tentar').onclick = tentarDeNovo;
-    document.getElementById('barto-trocar').onclick = function () {
-      guardarSessao(null);
-      try { realSession.removeItem(STASH_KEY); } catch (e) {}
-      mostrarLogin('');
-    };
+    if (!semTrocar) {
+      document.getElementById('barto-trocar').onclick = function () {
+        guardarSessao(null);
+        try { realSession.removeItem(STASH_KEY); } catch (e) {}
+        mostrarLogin('');
+      };
+    }
   }
   function mostrarLogin(erro) {
     var emailGuardado = sessao && sessao.email ? sessao.email : '';
@@ -500,7 +519,24 @@
 
   // ─── abertura: login conferido → dados do Supabase ───────────────────────
   function guardarStashERecarregar(obj) {
-    try { realSession.setItem(STASH_KEY, JSON.stringify(obj)); } catch (e) {}
+    var texto = JSON.stringify(obj);
+    var guardou = false;
+    try {
+      realSession.setItem(STASH_KEY, texto);
+      guardou = realSession.getItem(STASH_KEY) === texto;
+    } catch (e) {}
+    if (!guardou) {
+      // Sem guardar, recarregar repetiria a sincronização para sempre.
+      mostrarErroOverlay(
+        'O navegador não deixou guardar os dados nesta aba (modo privado ou armazenamento cheio). ' +
+        'Saia do modo privado e toque em Tentar de novo.',
+        function () {
+          mostrarCarregando('Sincronizando com o Supabase…');
+          void aposLogin();
+        }
+      );
+      return;
+    }
     location.reload();
   }
   function aposLogin() {
@@ -514,10 +550,26 @@
         var stashObj = null;
         if (stash) { try { stashObj = JSON.parse(stash); } catch (e) {} }
         var stashRev = stashObj ? revDe(stashObj) : 0;
+        // A aba já abriu com a estrutura do sistema (recarregamento anterior).
+        var stashComEstrutura = !!(stashObj && Array.isArray(stashObj.pedidosCompra) &&
+          Array.isArray(stashObj.lancamentos) && Array.isArray(stashObj.fornecedores));
 
         if (!linha) {
           var inicial = stashObj && !dadosVazios(stashObj) ? stashObj : estadoVazio(0);
-          return criarEstado(inicial, revDe(inicial)).then(function () {
+          return criarEstado(inicial, revDe(inicial)).then(function (criado) {
+            if (!criado) {
+              // Não recarregar: se a linha existe mas não é visível (ou a
+              // gravação foi recusada), recarregar repetiria isto para sempre.
+              mostrarErroOverlay(
+                'Não consegui criar nem ler os dados no Supabase. Confira se o arquivo ' +
+                '01-estrutura.sql rodou inteiro no SQL Editor e toque em Tentar de novo.',
+                function () {
+                  mostrarCarregando('Sincronizando com o Supabase…');
+                  void aposLogin();
+                }
+              );
+              return;
+            }
             guardarStashERecarregar(inicial);
           });
         }
@@ -531,7 +583,21 @@
             var novaRev = Math.max(stashRev, revisao + 1);
             stashObj._meta = Object.assign({}, stashObj._meta, { rev: novaRev });
             return gravarEstado(stashObj, revisao, novaRev).then(function (gravado) {
-              if (!gravado) { location.reload(); return; }
+              if (!gravado) {
+                // Nunca recarregar aqui: com a gravação recusada, recarregar
+                // entraria neste mesmo ramo para sempre (tela travada em
+                // "Sincronizando"). Os dados desta aba ficam guardados.
+                mostrarErroOverlay(
+                  'Seus dados estão nesta aba, mas o Supabase recusou a gravação. ' +
+                  'Não feche esta aba. Confira as permissões (01-estrutura.sql) e toque em Tentar de novo.',
+                  function () {
+                    mostrarCarregando('Sincronizando com o Supabase…');
+                    void aposLogin();
+                  },
+                  true
+                );
+                return;
+              }
               try {
                 realSession.setItem(AVISO_KEY,
                   'Seus dados foram importados para o Supabase. A partir de agora é lá que o sistema grava.');
@@ -539,11 +605,30 @@
               guardarStashERecarregar(stashObj);
             });
           }
+          if (stashComEstrutura) {
+            // Supabase ainda vazio e a aba já abriu com a estrutura vazia:
+            // libera a tela. Recarregar de novo aqui era o loop infinito da
+            // primeira entrada pelo site ("Sincronizando" para sempre).
+            revSincronizada = revisao;
+            ultimoSalvo = stash;
+            liberarTela();
+            return;
+          }
           guardarStashERecarregar(estadoVazio(revisao));
           return;
         }
 
         var supaRev = Math.max(revisao, revDe(dados));
+
+        if (stashObj && semMeta(stashObj) === semMeta(dados)) {
+          // Conteúdo igual ao do Supabase (a revisão da coluna manda nas
+          // próximas gravações): libera sem recarregar, mesmo se os números
+          // de revisão divergirem — exigir igualdade recarregava para sempre.
+          revSincronizada = revisao;
+          ultimoSalvo = stash;
+          liberarTela();
+          return;
+        }
 
         if (stashObj && stashRev > supaRev) {
           // Alteração desta aba que não chegou ao Supabase: tenta gravar.
@@ -560,13 +645,6 @@
               function () { recarregarDoSupabase(); }
             );
           });
-        }
-
-        if (stashObj && stashRev === supaRev && semMeta(stashObj) === semMeta(dados)) {
-          revSincronizada = supaRev;
-          ultimoSalvo = stash;
-          liberarTela();
-          return;
         }
 
         guardarStashERecarregar(dados);
